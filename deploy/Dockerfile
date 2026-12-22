@@ -10,7 +10,7 @@ COPY tsconfig.json vite.config.ts index.html ./
 COPY src ./src
 RUN npm run build
 
-FROM nginx:1.30-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+FROM nginx:1.31-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
 # Bod 7 kontraktu: obraz v sobě nese commit, ze kterého je. Bez toho ani
 # /health, ani HTTP 200 nedokazují, že neběží verze z minula.
 ARG VERZE=neznama
