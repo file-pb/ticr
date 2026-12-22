@@ -1,0 +1,145 @@
+# Hlídka zranitelných závislostí (V3 bezpečnostního dohledu,
+# platform/docs/BEZPECNOST-DOHLED.md).
+#
+# <b>Proč:</b> upozornění na zranitelnou závislost se dřív objevilo jen jako
+# varování v logu buildu (`NU1903`) a čekalo, až ho někdo přečte — 12 dní.
+# 22. 12. 2026 měl `filip` kritické upozornění na Next a nikdo o něm nevěděl,
+# protože Dependabot tam hlídal jen Docker. Tohle běží denně, i když se do
+# repozitáře nic nepushuje, a nenasazuje ani neblokuje nic.
+#
+# <b>Co hlásí:</b> HIGH a CRITICAL, které nejsou v `.github/prijata-rizika.txt`
+# (logika i důvody v `.github/hlidka-zavislosti.py`). npm čte jen lockfile,
+# nic neinstaluje.
+#
+# <b>Nález jde do issue</b> „Zranitelné závislosti“, čistý běh ho zavře;
+# běh s nálezem navíc skončí červeně. Kontrola, která neproběhla, je nález.
+#
+# <b>Hlášení se dá vyzkoušet nanečisto</b> (`zkouska` u ručního běhu).
+name: hlidka-zavislosti
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+    inputs:
+      zkouska:
+        description: 'Nanečisto: vynutit nález a vyzkoušet hlášení'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: hlidka-zavislosti
+
+env:
+  # Jediné dva řádky, které se mezi projekty liší.
+  NPM: '.'
+  DOTNET: ''
+
+jobs:
+  kontrola:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      stav: ${{ steps.kontrola.outputs.stav }}
+      nalez: ${{ steps.kontrola.outputs.nalez }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: env.DOTNET != ''
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Zkontrolovat
+        id: kontrola
+        env:
+          ZKOUSKA: ${{ (github.event_name == 'workflow_dispatch' && inputs.zkouska) && 'ano' || 'ne' }}
+        run: |
+          set -uo pipefail
+          python3 .github/hlidka-zavislosti.py > nalez.md 2>&1
+          kod=$?
+          case $kod in
+            0) stav=klid ;;
+            3) stav=nalez ;;
+            *) stav=nalez
+               { echo; echo "**Kontrola skončila kódem $kod** — stav závislostí je neznámý, ne dobrý."; } >> nalez.md ;;
+          esac
+          if [ "$ZKOUSKA" = "ano" ]; then
+            stav=nalez
+            { echo; echo "**Tohle je zkouška hlášení, ne skutečný nález.**"; } >> nalez.md
+          fi
+          cat nalez.md
+          cat nalez.md >> "$GITHUB_STEP_SUMMARY"
+          echo "stav=$stav" >> "$GITHUB_OUTPUT"
+          {
+            echo 'nalez<<KONEC_NALEZU'
+            head -c 60000 nalez.md
+            echo
+            echo 'KONEC_NALEZU'
+          } >> "$GITHUB_OUTPUT"
+
+  hlaseni:
+    needs: kontrola
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Nahlásit nebo uzavřít
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          NADPIS: 'Zranitelné závislosti'
+          STAV: ${{ needs.kontrola.outputs.stav }}
+          VYSLEDEK: ${{ needs.kontrola.result }}
+          NALEZ: ${{ needs.kontrola.outputs.nalez }}
+        run: |
+          set -uo pipefail
+          beh="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          cislo=$(gh issue list --state open --search "$NADPIS in:title" \
+                    --json number,title --jq "[.[] | select(.title == \"$NADPIS\")] | first | .number // empty")
+
+          if [ "$VYSLEDEK" = "success" ] && [ "$STAV" = "klid" ]; then
+            if [ -n "$cislo" ]; then
+              gh issue close "$cislo" --comment "Čistá kontrola, zavírám. $beh"
+              echo "::notice::Klid, zavřeno #$cislo."
+            else
+              echo "::notice::Klid."
+            fi
+            exit 0
+          fi
+
+          {
+            if [ "$VYSLEDEK" != "success" ]; then
+              echo "**Kontrola sama spadla** — stav závislostí je neznámý, ne dobrý."
+              echo
+            fi
+            printf '%s\n' "$NALEZ"
+            echo
+            echo "Oprava: povýšit balíček, nebo riziko vědomě přijmout řádkem v"
+            echo "\`.github/prijata-rizika.txt\` i s důvodem. Čistá kontrola tohle issue sama zavře."
+            echo
+            echo "Běh: $beh"
+          } > telo.md
+
+          # Denní běh: na otevřené issue se komentuje, jen když se nález změnil.
+          otisk=$(printf '%s' "$NALEZ" | sha256sum | cut -c1-16)
+          echo "<!-- otisk:$otisk -->" >> telo.md
+
+          if [ -n "$cislo" ]; then
+            posledni=$(gh issue view "$cislo" --json body,comments \
+                         --jq '[.body] + [.comments[].body] | last')
+            if grep -q "otisk:$otisk" <<< "$posledni"; then
+              echo "::warning::Beze změny proti #$cislo."
+            else
+              gh issue comment "$cislo" --body-file telo.md
+              echo "::warning::Přikomentováno k #$cislo."
+            fi
+          else
+            url=$(gh issue create --title "$NADPIS" --body-file telo.md)
+            echo "::warning::Otevřeno $url"
+          fi
+          exit 1
