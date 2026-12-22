@@ -58,6 +58,9 @@ jobs:
         env:
           ZKOUSKA: ${{ (github.event_name == 'workflow_dispatch' && inputs.zkouska) && 'ano' || 'ne' }}
         run: |
+          # `run:` je `bash -e`: bez `set +e` by nenulový kód skeneru/kontroly
+          # ukončil krok dřív, než se nález zapíše (chycené zkouškou 22. 12. 2026).
+          set +e
           set -uo pipefail
           python3 .github/hlidka-zavislosti.py > nalez.md 2>&1
           kod=$?

@@ -72,6 +72,9 @@ jobs:
           TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
           ZKOUSKA: ${{ (github.event_name == 'workflow_dispatch' && inputs.zkouska) && 'ano' || 'ne' }}
         run: |
+          # `run:` je `bash -e`: bez `set +e` by nenulový kód skeneru/kontroly
+          # ukončil krok dřív, než se nález zapíše (chycené zkouškou 22. 12. 2026).
+          set +e
           set -uo pipefail
           stav=klid
           : > nalez.md
