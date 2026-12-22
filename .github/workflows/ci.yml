@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Ruční přestavba bez commitu: tak se opraví nález týdenního skenu image.
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

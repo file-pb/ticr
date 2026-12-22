@@ -1,0 +1,178 @@
+# Sken vlastních image na opravitelné zranitelnosti (V2 bezpečnostního dohledu,
+# platform/docs/BEZPECNOST-DOHLED.md).
+#
+# <b>Proč:</b> 22. 12. 2026 měly všechny naše image v provozu opravitelné HIGH
+# a CRITICAL — busybox, glibc, openssl, npm uvnitř obrazu — a nic z toho nikdo
+# neviděl. Dependabot čte lockfile a Dockerfile, ne to, co je doopravdy uvnitř
+# hotového obrazu; výrobci základních obrazů zaostávají za distribucí o týdny.
+#
+# <b>Co hlásí:</b> jen HIGH/CRITICAL **s dostupnou opravou** (`--ignore-unfixed`).
+# Na nález bez opravy se nedá nic udělat a šum by poplach naučil ignorovat.
+#
+# <b>Kdy:</b> po každém nasazení z pushe do `main` (co se právě nasadilo) a
+# týdně v pondělí (co se mezitím zveřejnilo o tom, co běží). Oprava týdenního
+# nálezu je obvykle jen přestavba: Dockerfile dělá `apk upgrade` při každém
+# buildu.
+#
+# <b>Nález jde do issue</b>, jako u `hlidka-zranitelnosti` v orlickypohar: selhání běhu si
+# nikdo nevšimne, otevřené issue vydrží. Na otevřené issue se komentuje;
+# čistý sken ho sám zavře, takže otevřené issue vždycky znamená „platí".
+#
+# <b>Skener nedostane víc práv, než potřebuje.</b> Trivy běží jako obraz
+# připnutý digestem (ne `trivy-action` přes tag — v březnu 2026 byly tagy té
+# akce i obrazy 0.69.4–0.69.6 podvržené) a v jobu, jehož token umí jen číst
+# balíčky. Issue zakládá druhý job, do kterého skener nesahá.
+#
+# <b>Hlášení se dá vyzkoušet nanečisto</b> (`zkouska` u ručního běhu).
+name: sken-image
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      zkouska:
+        description: 'Nanečisto: vynutit nález a vyzkoušet hlášení'
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: sken-image
+
+env:
+  # Jediný řádek, který se mezi projekty liší.
+  OBRAZY: >-
+    ghcr.io/${{ github.repository }}:latest
+  # Trivy 0.77.0 (1. 12. 2026), stejný digest na GHCR i Docker Hubu.
+  TRIVY: ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+
+jobs:
+  sken:
+    # Po nasazení jen z pushe: jen push do main staví image.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    outputs:
+      stav: ${{ steps.sken.outputs.stav }}
+      nalez: ${{ steps.sken.outputs.nalez }}
+    steps:
+      - name: Skenovat
+        id: sken
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          ZKOUSKA: ${{ (github.event_name == 'workflow_dispatch' && inputs.zkouska) && 'ano' || 'ne' }}
+        run: |
+          set -uo pipefail
+          stav=klid
+          : > nalez.md
+          mkdir -p "$HOME/trivy-cache"
+          for obraz in $OBRAZY; do
+            docker run --rm -e TRIVY_USERNAME -e TRIVY_PASSWORD \
+              -v "$HOME/trivy-cache:/root/.cache/trivy" "$TRIVY" \
+              image --quiet --image-src remote --severity HIGH,CRITICAL \
+              --ignore-unfixed --exit-code 3 --format json "$obraz" \
+              > vysledek.json 2> chyby.txt
+            kod=$?
+            case $kod in
+              0) echo "- \`$obraz\`: čisto" >> nalez.md ;;
+              3)
+                stav=nalez
+                {
+                  echo "### \`$obraz\`"
+                  echo
+                  echo '| balíček | je | oprava | závažnost | id |'
+                  echo '|---|---|---|---|---|'
+                  jq -r '[.Results[]? | .Vulnerabilities[]?
+                          | [.PkgName, .InstalledVersion, .FixedVersion, .Severity, .VulnerabilityID]]
+                         | unique[] | "| " + join(" | ") + " |"' vysledek.json
+                  echo
+                } >> nalez.md
+                ;;
+              *)
+                # Sken, který neproběhl, nesmí vyjít jako „čisto".
+                stav=nalez
+                {
+                  echo "### \`$obraz\`: **sken neproběhl** (kód $kod)"
+                  echo '```'
+                  tail -20 chyby.txt
+                  echo '```'
+                } >> nalez.md
+                ;;
+            esac
+          done
+          if [ "$ZKOUSKA" = "ano" ]; then
+            stav=nalez
+            echo "**Tohle je zkouška hlášení, ne skutečný nález.** Zavři to." >> nalez.md
+          fi
+          cat nalez.md
+          cat nalez.md >> "$GITHUB_STEP_SUMMARY"
+          echo "stav=$stav" >> "$GITHUB_OUTPUT"
+          {
+            echo 'nalez<<KONEC_NALEZU'
+            head -c 60000 nalez.md
+            echo
+            echo 'KONEC_NALEZU'
+          } >> "$GITHUB_OUTPUT"
+
+  hlaseni:
+    needs: sken
+    if: always() && needs.sken.result != 'skipped'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Nahlásit nebo uzavřít
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          NADPIS: 'Sken image: opravitelné zranitelnosti'
+          STAV: ${{ needs.sken.outputs.stav }}
+          VYSLEDEK: ${{ needs.sken.result }}
+          NALEZ: ${{ needs.sken.outputs.nalez }}
+        run: |
+          set -uo pipefail
+          beh="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          cislo=$(gh issue list --state open --search "$NADPIS in:title" \
+                    --json number,title --jq "[.[] | select(.title == \"$NADPIS\")] | first | .number // empty")
+
+          if [ "$VYSLEDEK" = "success" ] && [ "$STAV" = "klid" ]; then
+            if [ -n "$cislo" ]; then
+              gh issue close "$cislo" --comment "Čistý sken, zavírám. $beh"
+              echo "::notice::Čisto, zavřeno #$cislo."
+            else
+              echo "::notice::Čisto."
+            fi
+            exit 0
+          fi
+
+          {
+            if [ "$VYSLEDEK" != "success" ]; then
+              echo "**Sken sám spadl** — stav image je neznámý, ne dobrý."
+              echo
+            fi
+            printf '%s\n' "$NALEZ"
+            echo
+            echo "Oprava bývá přestavba (\`apk upgrade\` / \`apt-get upgrade\` v Dockerfile):"
+            echo "ruční spuštění \`ci\`. Čistý sken tohle issue sám zavře."
+            echo
+            echo "Běh: $beh"
+          } > telo.md
+
+          if [ -n "$cislo" ]; then
+            gh issue comment "$cislo" --body-file telo.md
+            echo "::warning::Přikomentováno k #$cislo."
+          else
+            url=$(gh issue create --title "$NADPIS" --body-file telo.md)
+            echo "::warning::Otevřeno $url"
+          fi
+          exit 1
