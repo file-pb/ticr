@@ -10,3 +10,9 @@ updates:
     open-pull-requests-limit: 3
     commit-message:
       prefix: "docker"
+    # Jen záplaty a nové otisky v téže řadě. nginx 1.31 je mainline (lichá),
+    # podporovaná je sudá 1.30; přechod na novou řadu Node je rozhodnutí,
+    # ne automat — hlídka verzí ohlásí, až řadě dochází podpora.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
