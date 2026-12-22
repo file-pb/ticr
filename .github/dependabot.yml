@@ -1,0 +1,12 @@
+# Jen základní obrazy: připnuté otiskem, takže bez tohohle by se
+# opravy nginxu a Node do image nikdy nedostaly (platform S19).
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: "/deploy"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "docker"
