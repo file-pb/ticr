@@ -14,16 +14,17 @@
 # nálezu je obvykle jen přestavba: Dockerfile dělá `apk upgrade` při každém
 # buildu.
 #
-# <b>Nález jde do issue</b>, jako u `hlidka-zranitelnosti` v orlickypohar: selhání běhu si
-# nikdo nevšimne, otevřené issue vydrží. Na otevřené issue se komentuje;
-# čistý sken ho sám zavře, takže otevřené issue vždycky znamená „platí".
+# <b>Nález jde do issue</b> se štítkem `bezpecnost` a termínem
+# (`.github/nahlas.py`): selhání běhu si nikdo nevšimne, otevřené issue vydrží.
+# Čistý sken ho sám zavře, takže otevřené issue vždycky znamená „platí".
 #
 # <b>Skener nedostane víc práv, než potřebuje.</b> Trivy běží jako obraz
 # připnutý digestem (ne `trivy-action` přes tag — v březnu 2026 byly tagy té
 # akce i obrazy 0.69.4–0.69.6 podvržené) a v jobu, jehož token umí jen číst
 # balíčky. Issue zakládá druhý job, do kterého skener nesahá.
 #
-# <b>Hlášení se dá vyzkoušet nanečisto</b> (`zkouska` u ručního běhu).
+# <b>Zkouška jen na skutečném nálezu:</b> na větvi dej do `OBRAZY` starý obraz a
+# pusť `gh workflow run sken-image --ref <větev>`; běh z `main` issue zavře.
 name: sken-image
 
 on:
@@ -34,11 +35,6 @@ on:
   schedule:
     - cron: '41 4 * * 1'
   workflow_dispatch:
-    inputs:
-      zkouska:
-        description: 'Nanečisto: vynutit nález a vyzkoušet hlášení'
-        type: boolean
-        default: false
 
 permissions: {}
 
@@ -62,22 +58,20 @@ jobs:
     permissions:
       packages: read
     outputs:
-      stav: ${{ steps.sken.outputs.stav }}
-      nalez: ${{ steps.sken.outputs.nalez }}
+      nalezy: ${{ steps.sken.outputs.nalezy }}
     steps:
       - name: Skenovat
         id: sken
         env:
           TRIVY_USERNAME: ${{ github.actor }}
           TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-          ZKOUSKA: ${{ (github.event_name == 'workflow_dispatch' && inputs.zkouska) && 'ano' || 'ne' }}
         run: |
           # `run:` je `bash -e`: bez `set +e` by nenulový kód skeneru/kontroly
           # ukončil krok dřív, než se nález zapíše (chycené zkouškou 22. 12. 2026).
           set +e
           set -uo pipefail
-          stav=klid
-          : > nalez.md
+          : > nalezy.jsonl
+          : > chyby.jsonl
           mkdir -p "$HOME/trivy-cache"
           for obraz in $OBRAZY; do
             docker run --rm -e TRIVY_USERNAME -e TRIVY_PASSWORD \
@@ -87,95 +81,51 @@ jobs:
               > vysledek.json 2> chyby.txt
             kod=$?
             case $kod in
-              0) echo "- \`$obraz\`: čisto" >> nalez.md ;;
+              0) echo "$obraz: čisto" ;;
               3)
-                stav=nalez
-                {
-                  echo "### \`$obraz\`"
-                  echo
-                  echo '| balíček | je | oprava | závažnost | id |'
-                  echo '|---|---|---|---|---|'
-                  jq -r '[.Results[]? | .Vulnerabilities[]?
-                          | [.PkgName, .InstalledVersion, .FixedVersion, .Severity, .VulnerabilityID]]
-                         | unique[] | "| " + join(" | ") + " |"' vysledek.json
-                  echo
-                } >> nalez.md
+                # „Bez přihlášení" = AV:N a PR:N v kterémkoliv CVSS vektoru.
+                # Kód 3 bez přečteného nálezu nesmí vyjít jako „čisto".
+                if ! jq -c --arg obraz "${obraz##*/}" '
+                  [.Results[]? | .Vulnerabilities[]?] | unique_by([.VulnerabilityID, .PkgName])[]
+                  | {klic: "\($obraz) \(.PkgName) \(.VulnerabilityID)",
+                     zavaznost: (.Severity | ascii_downcase),
+                     bez_prihlaseni: ([(.CVSS // {})[] | (.V3Vector, .V40Vector) // empty
+                                       | select(contains("/AV:N/") and contains("/PR:N/"))] | length > 0),
+                     text: "\($obraz): \(.PkgName) \(.InstalledVersion) → \(.FixedVersion), \(.VulnerabilityID)"}
+                ' vysledek.json > jeden.jsonl || [ ! -s jeden.jsonl ]; then
+                  jq -nc --arg t "$obraz: nález nejde přečíst" '$t' >> chyby.jsonl
+                fi
+                cat jeden.jsonl >> nalezy.jsonl
                 ;;
               *)
-                # Sken, který neproběhl, nesmí vyjít jako „čisto".
-                stav=nalez
-                {
-                  echo "### \`$obraz\`: **sken neproběhl** (kód $kod)"
-                  echo '```'
-                  tail -20 chyby.txt
-                  echo '```'
-                } >> nalez.md
+                # Sken, který neproběhl, taky ne.
+                jq -nc --arg t "$obraz (kód $kod): $(tail -c 500 chyby.txt)" '$t' >> chyby.jsonl
                 ;;
             esac
           done
-          if [ "$ZKOUSKA" = "ano" ]; then
-            stav=nalez
-            echo "**Tohle je zkouška hlášení, ne skutečný nález.** Zavři to." >> nalez.md
-          fi
-          cat nalez.md
-          cat nalez.md >> "$GITHUB_STEP_SUMMARY"
-          echo "stav=$stav" >> "$GITHUB_OUTPUT"
-          {
-            echo 'nalez<<KONEC_NALEZU'
-            head -c 60000 nalez.md
-            echo
-            echo 'KONEC_NALEZU'
-          } >> "$GITHUB_OUTPUT"
+          jq -nc --slurpfile n nalezy.jsonl --slurpfile ch chyby.jsonl '
+            {nalezy: ($n | sort_by(.zavaznost != "critical", .klic) | .[:100]),
+             celkem: ($n | length), chyby: $ch}' > nalezy.json
+          jq . nalezy.json
+          { echo '```json'; jq . nalezy.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          echo "nalezy=$(cat nalezy.json)" >> "$GITHUB_OUTPUT"
 
   hlaseni:
     needs: sken
     if: always() && needs.sken.result != 'skipped'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       issues: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
       - name: Nahlásit nebo uzavřít
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
           NADPIS: 'Sken image: opravitelné zranitelnosti'
-          STAV: ${{ needs.sken.outputs.stav }}
-          VYSLEDEK: ${{ needs.sken.result }}
-          NALEZ: ${{ needs.sken.outputs.nalez }}
-        run: |
-          set -uo pipefail
-          beh="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          cislo=$(gh issue list --state open --search "$NADPIS in:title" \
-                    --json number,title --jq "[.[] | select(.title == \"$NADPIS\")] | first | .number // empty")
-
-          if [ "$VYSLEDEK" = "success" ] && [ "$STAV" = "klid" ]; then
-            if [ -n "$cislo" ]; then
-              gh issue close "$cislo" --comment "Čistý sken, zavírám. $beh"
-              echo "::notice::Čisto, zavřeno #$cislo."
-            else
-              echo "::notice::Čisto."
-            fi
-            exit 0
-          fi
-
-          {
-            if [ "$VYSLEDEK" != "success" ]; then
-              echo "**Sken sám spadl** — stav image je neznámý, ne dobrý."
-              echo
-            fi
-            printf '%s\n' "$NALEZ"
-            echo
-            echo "Oprava bývá přestavba (\`apk upgrade\` / \`apt-get upgrade\` v Dockerfile):"
-            echo "ruční spuštění \`ci\`. Čistý sken tohle issue sám zavře."
-            echo
-            echo "Běh: $beh"
-          } > telo.md
-
-          if [ -n "$cislo" ]; then
-            gh issue comment "$cislo" --body-file telo.md
-            echo "::warning::Přikomentováno k #$cislo."
-          else
-            url=$(gh issue create --title "$NADPIS" --body-file telo.md)
-            echo "::warning::Otevřeno $url"
-          fi
-          exit 1
+          RADA: >-
+            Oprava bývá přestavba (`apk upgrade` / `apt-get upgrade` v Dockerfile):
+            ruční spuštění `ci`.
+          NALEZY: ${{ needs.sken.outputs.nalezy }}
+        run: python3 .github/nahlas.py
