@@ -15,7 +15,7 @@ v prohlížeči a dá se vyexportovat do souboru.
 | Studijní režim | **funguje** — znění otázky, normativní odkaz, hledání podle textu, čísla i normy |
 | Zkouška nanečisto | implementovaná, ale **nelze ji spustit** — chybí ověřené odpovědi |
 | Procvičování | implementované, běží podle toho, kolik je odpovědí |
-| Ověřených odpovědí | **0 ze 430** |
+| Ověřených odpovědí | **93 ze 430**, stav drží [docs/COVERAGE.md](docs/COVERAGE.md) |
 
 Oficiální dokumenty TIČR obsahují znění otázek a odkazy na předpisy. **Klíč
 správných odpovědí ani možnosti A/B/C nezveřejňují.** Proto je klíč samostatný
@@ -193,13 +193,14 @@ neodcházejí. Jak se odpověď přidává: [docs/PRISPEVKY.md](docs/PRISPEVKY.m
 
 ## Nasazení
 
-Statický obraz za Traefikem, bez databáze. Doména je v proměnné `DOMENA`, ne
-natvrdo v kódu — aplikace se dá předat jinému správci bez zásahu do
+Statický obraz za Traefikem, bez databáze. Doména je v proměnných `APP_NAME` a
+`PLATFORM_DOMAIN`, ne natvrdo v kódu — aplikace se dá předat jinému správci bez zásahu do
 repozitáře. Postup a předávací stav: [docs/PREDANI.md](docs/PREDANI.md).
 
 ```bash
-DOMENA=example.cz GHCR_OWNER=owner docker compose -f deploy/docker-compose.yml up -d
-curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/health
+IMAGE=ghcr.io/owner/ticr:latest APP_NAME=ticr PLATFORM_DOMAIN=example.cz \
+  docker compose -f deploy/docker-compose.yml up -d
+curl -s -o /dev/null -w "%{http_code}\n" https://ticr.example.cz/health
 ```
 
 ## Známá omezení
